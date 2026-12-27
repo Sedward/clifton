@@ -8,3 +8,6 @@ rust-version.workspace = true
 
 [lints]
 workspace = true
+[dependencies]
+# Shared data types and the ReadView trait. Not a new external dependency.
+clifton-storage = { path = "../clifton-storage" }
