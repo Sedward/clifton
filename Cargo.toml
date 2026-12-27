@@ -15,6 +15,9 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/OWNER/clifton"
 rust-version = "1.85"
 
+[workspace.dependencies]
+proptest = "1.5"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

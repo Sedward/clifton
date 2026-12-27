@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use clifton_storage::{Batch, Entry, KeyRange, ObjectId, ReadView, StorageError, Timestamp};
+use clifton_storage::{Batch, Entry, KeyRange, ObjectId, Op, ReadView, StorageError, Timestamp};
 
 /// Why a handler failed. A failed turn writes nothing (G3), and the host drops the
 /// in-memory instance, because its fields may have changed (see the design note).
@@ -78,10 +78,6 @@ pub struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     /// Built by the host for each turn. `view` already layers committed-but-unapplied
     /// batches over the engine.
-    #[expect(
-        dead_code,
-        reason = "used by Host::step in M1; remove this attribute then"
-    )]
     pub(crate) fn new(object: &'a ObjectId, view: &'a dyn ReadView, now: Timestamp) -> Self {
         Self {
             object,
@@ -98,49 +94,106 @@ impl<'a> Ctx<'a> {
 
     /// The value of `key`, including this turn's own writes (G6).
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ObjectError> {
-        let _ = (key, self.view);
-        todo!("M1")
+        // Scan the batch in reverse: the last write to this key wins (G6).
+        for op in self.writes.ops.iter().rev() {
+            match op {
+                Op::Put { key: k, value, .. } if k.as_slice() == key => {
+                    return Ok(Some(value.clone()));
+                }
+                Op::Delete { key: k } if k.as_slice() == key => {
+                    return Ok(None);
+                }
+                Op::DeleteRange { start, end }
+                    if key >= start.as_slice() && key < end.as_slice() =>
+                {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+        // Fall through to the layered view (engine + overlay).
+        Ok(self.view.get(self.object, key)?)
     }
 
     /// Up to `limit` entries in `range`, ascending by key, including this turn's own
     /// writes and deletes (G6).
     pub fn list(&self, range: &KeyRange, limit: usize) -> Result<Vec<Entry>, ObjectError> {
-        let _ = (range, limit);
-        todo!("M1")
+        // Start from the view (engine + overlay).
+        let mut entries: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = self
+            .view
+            .range(self.object, range, usize::MAX)?
+            .into_iter()
+            .collect();
+
+        // Apply batch ops in order.
+        for op in &self.writes.ops {
+            match op {
+                Op::Put { key, value } => {
+                    entries.insert(key.clone(), value.clone());
+                }
+                Op::Delete { key } => {
+                    entries.remove(key);
+                }
+                Op::DeleteRange { start, end } => {
+                    entries.retain(|k, _| {
+                        !(k.as_slice() >= start.as_slice() && k.as_slice() < end.as_slice())
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // Filter to the requested range and limit.
+        let out: Vec<Entry> = entries
+            .into_iter()
+            .filter(|(k, _)| clifton_storage::in_range(range, k))
+            .take(limit)
+            .collect();
+        Ok(out)
     }
 
     /// The object's alarm as this turn sees it.
     pub fn alarm(&self) -> Result<Option<Timestamp>, ObjectError> {
-        todo!("M1")
+        // Scan the batch in reverse: the last alarm op wins.
+        for op in self.writes.ops.iter().rev() {
+            match op {
+                Op::SetAlarm(ts) => return Ok(Some(*ts)),
+                Op::DeleteAlarm => return Ok(None),
+                _ => {}
+            }
+        }
+        Ok(self.view.alarm(self.object)?)
     }
 
     /// Stages `key = value`.
     pub fn put(&mut self, key: &[u8], value: &[u8]) {
-        let _ = (key, value, &mut self.writes);
-        todo!("M1")
+        self.writes.ops.push(Op::Put {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        });
     }
 
     /// Stages the removal of `key`.
     pub fn delete(&mut self, key: &[u8]) {
-        let _ = key;
-        todo!("M1")
+        self.writes.ops.push(Op::Delete { key: key.to_vec() });
     }
 
     /// Stages the removal of every key in `[start, end)`.
     pub fn delete_range(&mut self, start: &[u8], end: &[u8]) {
-        let _ = (start, end);
-        todo!("M1")
+        self.writes.ops.push(Op::DeleteRange {
+            start: start.to_vec(),
+            end: end.to_vec(),
+        });
     }
 
     /// Stages setting the alarm to `at`. Durable exactly when the turn commits.
     pub fn set_alarm(&mut self, at: Timestamp) {
-        let _ = at;
-        todo!("M1")
+        self.writes.ops.push(Op::SetAlarm(at));
     }
 
     /// Stages removing the alarm.
     pub fn delete_alarm(&mut self) {
-        todo!("M1")
+        self.writes.ops.push(Op::DeleteAlarm);
     }
 
     /// The current time from the injected clock (the last `Event::Tick`).
@@ -149,10 +202,6 @@ impl<'a> Ctx<'a> {
     }
 
     /// The batch this turn produced. Used by the host when the turn ends.
-    #[expect(
-        dead_code,
-        reason = "used by Host::step in M1; remove this attribute then"
-    )]
     pub(crate) fn into_batch(self) -> Batch {
         self.writes
     }
