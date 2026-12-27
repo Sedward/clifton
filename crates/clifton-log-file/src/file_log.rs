@@ -76,6 +76,10 @@ pub struct FileLog<F: Fs> {
 
     /// All known segments, keyed by `first_global_seq`.
     segments: BTreeMap<u64, SegmentState>,
+
+    /// The highest LSN truncated per object while this log is open, so that truncation never
+    /// lowers `tail` (LogStore contract; review finding F2).
+    truncated_upto: BTreeMap<ObjectId, Lsn>,
 }
 
 // ---------------------------------------------------------------------------
@@ -151,6 +155,7 @@ impl<F: Fs> FileLog<F> {
                 next_global_seq: 1,
                 objects,
                 segments,
+                truncated_upto: BTreeMap::new(),
             });
         }
 
@@ -307,6 +312,7 @@ impl<F: Fs> FileLog<F> {
             next_global_seq,
             objects,
             segments,
+            truncated_upto: BTreeMap::new(),
         })
     }
 
@@ -503,11 +509,14 @@ impl<F: Fs> LogStore for FileLog<F> {
         }
 
         // R2: check LSN ordering before writing.
-        let expected = self
-            .objects
-            .get(&record.object)
-            .and_then(|recs| recs.last_key_value().map(|(lsn, _)| lsn.next()))
-            .unwrap_or(Lsn(1));
+        let tail = self.tail(&record.object)?;
+        // LogStore contract: with no known tail (reopened after truncation, or a new object),
+        // any LSN >= 1 is accepted; recover checks continuity against the engine.
+        let expected = if tail == Lsn::ZERO && record.lsn >= Lsn(1) {
+            record.lsn
+        } else {
+            tail.next()
+        };
         if record.lsn != expected {
             return Err(StorageError::OutOfOrder {
                 expected,
@@ -622,11 +631,17 @@ impl<F: Fs> LogStore for FileLog<F> {
     }
 
     fn tail(&self, object: &ObjectId) -> Result<Lsn, StorageError> {
-        Ok(self
+        let stored = self
             .objects
             .get(object)
             .and_then(|recs| recs.last_key_value().map(|(lsn, _)| *lsn))
-            .unwrap_or(Lsn::ZERO))
+            .unwrap_or(Lsn::ZERO);
+        let truncated = self
+            .truncated_upto
+            .get(object)
+            .copied()
+            .unwrap_or(Lsn::ZERO);
+        Ok(stored.max(truncated))
     }
 
     fn objects(&self) -> Result<Vec<ObjectId>, StorageError> {
@@ -636,10 +651,21 @@ impl<F: Fs> LogStore for FileLog<F> {
     /// Allows the store to delete records of `object` with `lsn <= upto`.
     // R8
     fn truncate(&mut self, object: &ObjectId, upto: Lsn) -> Result<(), StorageError> {
-        // R8: forget index entries of that object with lsn <= upto.
+        // R8: forget index entries of that object with lsn <= upto, but remember the highest
+        // one so that `tail` does not go down (F2).
+        let tail = self.tail(object)?;
         if let Some(recs) = self.objects.get_mut(object) {
             recs.retain(|&lsn, _| lsn > upto);
+            if recs.is_empty() {
+                self.objects.remove(object);
+            }
         }
+        let floor = upto.min(tail);
+        let entry = self
+            .truncated_upto
+            .entry(object.clone())
+            .or_insert(Lsn::ZERO);
+        *entry = (*entry).max(floor);
 
         // R8: find segments that are not the current one and all of whose
         // records are forgotten (no IndexEntry references them).

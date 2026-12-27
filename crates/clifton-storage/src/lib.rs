@@ -129,6 +129,12 @@ pub trait LogStore {
     ///
     /// Must reject a record whose LSN is not exactly `tail(object).next()`
     /// (counting buffered records) with [`StorageError::OutOfOrder`] (G9).
+    ///
+    /// Exception: when `tail(object)` is [`Lsn::ZERO`] (the log holds no record of the
+    /// object and does not remember one, e.g. after its records were truncated and the log
+    /// was reopened), any LSN `>= 1` is accepted. Continuity across truncation is then
+    /// owned by the caller (the host continues from the engine's applied LSN) and checked
+    /// by [`recover`].
     fn append(&mut self, record: &LogRecord) -> Result<(), StorageError>;
 
     /// Makes every record appended so far durable.
@@ -143,7 +149,8 @@ pub trait LogStore {
     fn read_from(&self, object: &ObjectId, from: Lsn) -> Result<Vec<LogRecord>, StorageError>;
 
     /// The highest LSN appended for `object`, including buffered records
-    /// ([`Lsn::ZERO`] if none).
+    /// ([`Lsn::ZERO`] if none). [`truncate`](LogStore::truncate) never lowers it while the
+    /// log is open; after a reopen it is the highest LSN still stored.
     fn tail(&self, object: &ObjectId) -> Result<Lsn, StorageError>;
 
     /// Every object with at least one record, ascending.
@@ -181,39 +188,43 @@ pub struct Replayed {
 ///
 /// Must be a deterministic function of the durable contents of `engine` and `log`
 /// (G8), and idempotent: running it again changes nothing. Afterwards
-/// `engine.applied_lsn(o) == log.tail(o)` for every object `o`.
+/// `engine.applied_lsn(o) >= log.tail(o)` for every object `o`.
 ///
-/// An engine whose applied LSN is **ahead** of the log is corruption (the log is the
-/// truth) and returns [`StorageError::Corrupt`].
+/// The engine may be **ahead** of the log: after a checkpoint, the log's records up to the
+/// checkpoint may have been truncated (M2 design S6). What must hold is **continuity**: the
+/// log's first record of an object must be at or before `applied_lsn + 1`. A log that starts
+/// later has lost records the engine never saw: [`StorageError::Corrupt`] (G4, G9).
+///
+/// (An engine that is ahead because the log lost *synced* records cannot be told apart from a
+/// truncated log here; the simulator's checkers catch that case.)
 pub fn recover<E: Engine, L: LogStore>(
     engine: &mut E,
     log: &L,
 ) -> Result<RecoveryReport, StorageError> {
     let mut report = RecoveryReport::default();
-    // Iterate over objects in deterministic order (sorted by ObjectId).
-    let objects = log.objects()?;
-    for object in &objects {
+    // Objects in ascending order (G8: deterministic).
+    for object in &log.objects()? {
         let applied = engine.applied_lsn(object)?;
-        let tail = log.tail(object)?;
-
-        if applied > tail {
-            // The engine is ahead of the log: the log is the truth (G3).
+        let records = log.read_from(object, Lsn::ZERO)?;
+        let Some(first) = records.first() else {
+            continue;
+        };
+        if first.lsn > applied.next() {
             return Err(StorageError::Corrupt(format!(
-                "engine LSN {} ahead of log tail {} for {object:?}",
-                applied.0, tail.0
+                "gap for {object:?}: engine applied up to {}, log starts at {}",
+                applied.0, first.lsn.0
             )));
         }
-
-        if applied < tail {
-            let from = applied.next();
-            let records = log.read_from(object, from)?;
-            for rec in &records {
+        let to_apply: Vec<&LogRecord> = records.iter().filter(|r| r.lsn > applied).collect();
+        if let (Some(from), Some(to)) = (to_apply.first(), to_apply.last()) {
+            let (from, to) = (from.lsn, to.lsn);
+            for rec in to_apply {
                 engine.apply(rec)?;
             }
             report.replayed.push(Replayed {
                 object: object.clone(),
                 from,
-                to: tail,
+                to,
             });
         }
     }

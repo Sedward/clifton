@@ -86,6 +86,8 @@ pub struct SimFs {
     rng: SimRng,
     faults: FsFaults,
     stats: FsStats,
+    /// The next this-many syncs fail, regardless of `faults` (for targeted tests).
+    fail_syncs: u32,
 }
 
 fn len_of(buf: &[u8]) -> u64 {
@@ -122,7 +124,13 @@ impl SimFs {
             rng,
             faults,
             stats: FsStats::default(),
+            fail_syncs: 0,
         }
+    }
+
+    /// Makes the next `n` calls to `sync` fail (fsyncgate, S3), whatever the fault rates.
+    pub fn fail_next_syncs(&mut self, n: u32) {
+        self.fail_syncs = n;
     }
 
     /// Replaces the fault rates (for example: faults off during the quiet phase, G7).
@@ -335,7 +343,11 @@ impl Fs for SimFs {
 
     fn sync(&mut self, path: &str) -> Result<(), FsError> {
         self.file_mut(path)?;
-        if self.rng.chance(self.faults.sync_error) {
+        let forced = self.fail_syncs > 0;
+        if forced {
+            self.fail_syncs -= 1;
+        }
+        if forced || self.rng.chance(self.faults.sync_error) {
             // fsyncgate (S3): a prefix reaches the disk, the rest stays only in the cache, and
             // all of it is marked clean, so the next sync succeeds without it.
             self.stats.sync_errors += 1;

@@ -166,6 +166,8 @@ pub struct MemLog {
     synced_counts: BTreeMap<ObjectId, usize>,
     /// When true, the next call to [`sync`](LogStore::sync) returns `Err`.
     next_sync_fails: bool,
+    /// The highest LSN truncated per object, so truncation never lowers `tail` (F2).
+    truncated_upto: BTreeMap<ObjectId, Lsn>,
 }
 
 impl MemLog {
@@ -199,15 +201,14 @@ impl MemLog {
 
 impl LogStore for MemLog {
     fn append(&mut self, record: &LogRecord) -> Result<(), StorageError> {
-        let recs = self.records.entry(record.object.clone()).or_default();
-
-        // The next LSN must be tail + 1.
-        let tail = if recs.is_empty() {
-            Lsn::ZERO
+        // The next LSN must be tail + 1; with no known tail, any LSN >= 1 (LogStore contract).
+        let tail = self.tail(&record.object)?;
+        let expected = if tail == Lsn::ZERO && record.lsn >= Lsn(1) {
+            record.lsn
         } else {
-            recs.last().map_or(Lsn::ZERO, |r| r.lsn)
+            tail.next()
         };
-        let expected = tail.next();
+        let recs = self.records.entry(record.object.clone()).or_default();
         if record.lsn != expected {
             return Err(StorageError::OutOfOrder {
                 expected,
@@ -244,11 +245,17 @@ impl LogStore for MemLog {
     }
 
     fn tail(&self, object: &ObjectId) -> Result<Lsn, StorageError> {
-        Ok(self
+        let stored = self
             .records
             .get(object)
             .and_then(|r| r.last())
-            .map_or(Lsn::ZERO, |r| r.lsn))
+            .map_or(Lsn::ZERO, |r| r.lsn);
+        let truncated = self
+            .truncated_upto
+            .get(object)
+            .copied()
+            .unwrap_or(Lsn::ZERO);
+        Ok(stored.max(truncated))
     }
 
     fn objects(&self) -> Result<Vec<ObjectId>, StorageError> {
@@ -258,6 +265,12 @@ impl LogStore for MemLog {
     }
 
     fn truncate(&mut self, object: &ObjectId, upto: Lsn) -> Result<(), StorageError> {
+        let floor = upto.min(self.tail(object)?);
+        let entry = self
+            .truncated_upto
+            .entry(object.clone())
+            .or_insert(Lsn::ZERO);
+        *entry = (*entry).max(floor);
         let Some(recs) = self.records.get_mut(object) else {
             return Ok(());
         };
