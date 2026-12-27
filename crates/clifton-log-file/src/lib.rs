@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod crc32c;
 pub mod fs;
+pub mod record;
 
 pub use fs::{Fs, FsError};

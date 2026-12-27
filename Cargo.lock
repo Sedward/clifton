@@ -46,6 +46,10 @@ dependencies = [
 [[package]]
 name = "clifton-log-file"
 version = "0.0.0"
+dependencies = [
+ "clifton-storage",
+ "proptest",
+]
 
 [[package]]
 name = "clifton-runtime"

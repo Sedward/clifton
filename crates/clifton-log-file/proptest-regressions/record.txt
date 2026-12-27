@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc eeead922dd6a4912877e482c80780f11f7bb334ce72c9556d8c6c6c73ebd5230 # shrinks to record = LogRecord { object: ObjectId { class: "®ﬓପ0a", key: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, lsn: Lsn(1), batch: Batch { ops: [DeleteRange { start: [0, 0, 0], end: [0, 0, 0, 0] }, Put { key: [0, 0, 0, 0], value: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, Put { key: [0, 0, 0, 0, 0, 0], value: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, DeleteRange { start: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], end: [0, 0, 0, 0, 0, 0, 0, 0, 0] }] } }, epoch = 0, byte_idx = 127566371098393316, bit_idx = 2
