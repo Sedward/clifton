@@ -39,7 +39,7 @@ For a maintainer agent picking up the project. (Implementer subagents follow `AG
    status is still `planned`. Update with Seth's go-ahead.
 2. Test-driver shortcuts to fix in M2: `Reload` in `tests/support` crashes the whole `MemLog`;
    `MemLog` can't report which records are synced vs buffered.
-3. Repository URL in `Cargo.toml` is a placeholder (`OWNER/clifton`); no GitHub remote yet.
+3. ~~Repository URL placeholder~~: done, `https://github.com/Sedward/clifton`.
 4. Lean (`elan`) is installed in `~/.elan` but not on PATH: `export PATH="$HOME/.elan/bin:$PATH"`.
 
 ## Next: M2, the deterministic simulator
