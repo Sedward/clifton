@@ -147,7 +147,10 @@ Recovery reads the segments in order and decodes records until the end:
 
 - One shared log for all objects; one `sync` covers many turns (group commit).
 - Segment files `log/<first-global-seq>.seg`, rolled at a size limit (small in the simulator, so it
-  rolls often). Creating a segment is followed by `sync_dir`.
+  rolls often). **Before rolling, the current segment is synced**, then the new one is created;
+  `sync` covers `sync_dir` for new segments. Syncing before the roll guarantees that only the last
+  segment can have a torn tail, which is what the recovery rule in S5 assumes (found while writing
+  the task for the file log).
 - The sim engine (`SimEngine`) is a `MemEngine` plus a **checkpoint snapshot**: `checkpoint()` copies
   the state; a crash resets the engine to the last snapshot. So the engine is "durable at the last
   checkpoint", like a real engine with lazy flushing.
