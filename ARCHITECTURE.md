@@ -49,6 +49,7 @@ the system is correct and durable.
 | D7 | Distributed mode coordinates through an object storage bucket with conditional writes and epoch fencing, without consensus | Proposed | Proven by celld. The protocol is small enough to prove. |
 | D8 | The core is "sans-I/O": a pure state machine driven by events | Decided | Needed for DST, and it maps directly onto the Lean model. |
 | D9 | Lean 4 is the proof assistant | Proposed | Executable models, current momentum, and Aeneas translates Rust to Lean. |
+| D10 | M1 interface decisions I1–I11 (`docs/design/m1-interfaces.md`): sync driver-side storage traits, append + sync, poison on failed sync, drop the instance on a failed turn | Decided | Simple to fake and simulate; matches the fsync model; safe under fsync failures. |
 
 ---
 
@@ -264,27 +265,36 @@ docs/
 
 ### 7.1 Two traits
 
+The exact signatures are in `crates/clifton-storage/src/lib.rs` (decisions I1–I11 in
+`docs/design/m1-interfaces.md`). Both traits are **synchronous and driver-side**: the core
+never calls them. It emits `Append` / `Apply` / `Reload` commands; a driver executes them
+and reports the results as events, and the simulator decides when (and whether) they
+complete. The core reads through a separate `ReadView` trait.
+
 ```rust
 /// Durable, ordered, per-object log. The source of truth.
+/// Durability follows write + fsync: `append` buffers, `sync` makes everything appended durable.
 trait LogStore {
-    /// Durable once the completion event arrives. Must reject a gap or a duplicate LSN.
-    fn append(&mut self, object: &ObjectId, lsn: Lsn, batch: &Batch) -> OpId;
-    fn read_from(&self, object: &ObjectId, from: Lsn) -> OpId;
-    /// Allows deleting records at or below `upto`. Only called after the engine is durable at `upto`.
-    fn truncate(&mut self, object: &ObjectId, upto: Lsn) -> OpId;
+    fn append(&mut self, record: &LogRecord) -> Result<(), StorageError>; // rejects gaps/duplicates
+    fn sync(&mut self) -> Result<(), StorageError>;   // on Err: durability of pending records unknown
+    fn read_from(&self, object: &ObjectId, from: Lsn) -> Result<Vec<LogRecord>, StorageError>;
+    fn tail(&self, object: &ObjectId) -> Result<Lsn, StorageError>;
+    fn objects(&self) -> Result<Vec<ObjectId>, StorageError>;
+    fn truncate(&mut self, object: &ObjectId, upto: Lsn) -> Result<(), StorageError>;
 }
 
 /// Materialized state. A cache of the log that can be rebuilt.
-trait Engine {
-    fn get(&self, object: &ObjectId, key: &[u8]) -> Result<Option<Bytes>>;
-    fn range(&self, object: &ObjectId, range: KeyRange, limit: usize) -> Result<Vec<(Bytes, Bytes)>>;
-    /// Applies the batch and records `lsn` as the applied LSN, in one engine transaction.
-    fn apply(&mut self, object: &ObjectId, lsn: Lsn, batch: &Batch) -> Result<()>;
-    fn applied_lsn(&self, object: &ObjectId) -> Result<Lsn>;
-    /// Makes everything applied so far durable. Enables log truncation.
-    fn checkpoint(&mut self) -> Result<()>;
+trait Engine: ReadView {   // ReadView: get, range, alarm, applied_lsn
+    fn apply(&mut self, record: &LogRecord) -> Result<(), StorageError>; // idempotent for lsn <= applied
+    fn checkpoint(&mut self) -> Result<(), StorageError>;
+    fn alarms(&self) -> Result<Vec<(ObjectId, Timestamp)>, StorageError>;
 }
 ```
+
+**A failed `sync` poisons the object** ("fsyncgate"): the pending caller gets
+`Indeterminate`, queued callers get `Unavailable`, and the engine is rebuilt from what is
+actually durable before the object serves again. A sync is never retried and assumed to
+have succeeded.
 
 Key point: the **engine does not need to be durable at commit time.** The
 log is. The engine is synced lazily in checkpoints. This is the classic

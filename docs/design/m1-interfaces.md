@@ -1,6 +1,6 @@
 # M1 interfaces (draft for review)
 
-Status: **draft, awaiting review.** The code is in `crates/clifton-storage/src/{lib,types}.rs`
+Status: **accepted** (decision D10 in `ARCHITECTURE.md`). The code is in `crates/clifton-storage/src/{lib,types}.rs`
 and `crates/clifton-core/src/{lib,object,host}.rs`. It compiles; bodies are `todo!("M1")`.
 
 M1 = `clifton-core` in strict mode + `MemEngine` + `MemLog` + recovery, tested with
@@ -27,7 +27,7 @@ the overlay of committed-but-unapplied batches and the alarm index.
 `LogStore` returning an `OpId`. Here it is synchronous, and asynchrony lives in the
 *driver*: the simulator decides when (and whether) `Synced` arrives. The core never calls
 `LogStore` or `Engine::apply`. This keeps the traits simple to implement and to fake.
-*Proposed change to §7.1.*
+*Accepted; §7.1 updated.*
 
 **I2. `append` + `sync`, the fsync model.** `append` only buffers; `sync` makes everything
 appended durable. This mirrors `write` + `fsync` exactly, so the simulated disk models it
