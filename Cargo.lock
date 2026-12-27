@@ -60,6 +60,8 @@ name = "clifton-sim"
 version = "0.0.0"
 dependencies = [
  "clifton-log-file",
+ "clifton-storage",
+ "proptest",
 ]
 
 [[package]]

@@ -11,3 +11,7 @@ workspace = true
 [dependencies]
 # The Fs trait that SimFs implements. Workspace crate, not a new external dependency.
 clifton-log-file = { path = "../clifton-log-file" }
+
+[dev-dependencies]
+clifton-storage = { path = "../clifton-storage" }
+proptest = { workspace = true }

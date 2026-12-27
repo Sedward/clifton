@@ -6,7 +6,9 @@
 #![warn(missing_docs)]
 
 pub mod crc32c;
+pub mod file_log;
 pub mod fs;
 pub mod record;
 
+pub use file_log::{FileLog, FileLogConfig};
 pub use fs::{Fs, FsError};
