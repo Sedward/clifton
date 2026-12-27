@@ -4,7 +4,11 @@
 #![warn(missing_docs)]
 
 pub mod fs;
+pub mod history;
+pub mod object;
 pub mod rng;
 
 pub use fs::{FsFaults, FsStats, SimFs};
+pub use history::{Checker, HistoryEvent, Recovered, Violation};
+pub use object::{KvAlarmObj, KvOp, KvResult, Model};
 pub use rng::{Ppm, SimRng};

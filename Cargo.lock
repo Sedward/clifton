@@ -59,6 +59,7 @@ version = "0.0.0"
 name = "clifton-sim"
 version = "0.0.0"
 dependencies = [
+ "clifton-core",
  "clifton-log-file",
  "clifton-storage",
  "proptest",

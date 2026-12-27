@@ -8,10 +8,13 @@ rust-version.workspace = true
 
 [lints]
 workspace = true
+
 [dependencies]
+# Workspace crates: the host under test and the storage types. Not new external dependencies.
+clifton-core = { path = "../clifton-core" }
+clifton-storage = { path = "../clifton-storage" }
 # The Fs trait that SimFs implements. Workspace crate, not a new external dependency.
 clifton-log-file = { path = "../clifton-log-file" }
 
 [dev-dependencies]
-clifton-storage = { path = "../clifton-storage" }
 proptest = { workspace = true }
