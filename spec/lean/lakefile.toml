@@ -1,0 +1,6 @@
+name = "clifton-spec"
+version = "0.0.0"
+defaultTargets = ["Clifton"]
+
+[[lean_lib]]
+name = "Clifton"

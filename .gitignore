@@ -1,0 +1,5 @@
+target/
+spec/lean/.lake/
+__pycache__/
+*.so
+.DS_Store

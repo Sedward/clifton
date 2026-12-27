@@ -1,0 +1,17 @@
+# Enforces the sans-I/O rule (AGENTS.md rule 2, ARCHITECTURE.md §6.2) for clifton-core.
+# Clippy reads this file instead of any workspace-level clippy.toml for this crate.
+disallowed-types = [
+  { path = "std::time::Instant", reason = "sans-I/O: time arrives as an event" },
+  { path = "std::time::SystemTime", reason = "sans-I/O: time arrives as an event" },
+  { path = "std::fs::File", reason = "sans-I/O: emit a Command instead" },
+  { path = "std::net::TcpStream", reason = "sans-I/O: emit a Command instead" },
+  { path = "std::net::TcpListener", reason = "sans-I/O: emit a Command instead" },
+  { path = "std::net::UdpSocket", reason = "sans-I/O: emit a Command instead" },
+  { path = "std::collections::HashMap", reason = "deterministic iteration: use BTreeMap (AGENTS.md rule 4)" },
+  { path = "std::collections::HashSet", reason = "deterministic iteration: use BTreeSet (AGENTS.md rule 4)" },
+]
+disallowed-methods = [
+  { path = "std::thread::spawn", reason = "sans-I/O: no threads in core" },
+  { path = "std::time::Instant::now", reason = "sans-I/O: time arrives as an event" },
+  { path = "std::time::SystemTime::now", reason = "sans-I/O: time arrives as an event" },
+]
