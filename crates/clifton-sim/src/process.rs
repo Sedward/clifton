@@ -382,7 +382,7 @@ impl Process {
                 }
                 Command::WakeAt(t) => {
                     // P5: A later WakeAt replaces earlier ones.
-                    self.wake_at = Some(t);
+                    self.wake_at = t;
                 }
             }
         }

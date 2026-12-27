@@ -277,7 +277,7 @@ where
                     self.feed_event(event);
                 }
                 Command::WakeAt(ts) => {
-                    self.wake = Some(ts);
+                    self.wake = ts;
                 }
             }
         }

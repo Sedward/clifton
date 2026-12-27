@@ -266,14 +266,14 @@ fn b6_engine_read_error_is_unavailable() {
     };
 
     let mut host = Host::<Counter>::new(config, Timestamp(0), vec![]);
-    let cmds = host.step(
+    let cmds = no_wake(host.step(
         &fail_view,
         Event::Call {
             call: CallId(1),
             object: obj,
             request: CounterRequest::Get,
         },
-    );
+    ));
 
     // The call must fail with Unavailable, not silently default to Lsn(1) (B6).
     assert_eq!(cmds.len(), 1);
@@ -301,14 +301,14 @@ fn b7_transient_read_error_recovers() {
         fail_alarm: false,
     };
     let mut host = Host::<Counter>::new(config, Timestamp(0), vec![]);
-    let first = host.step(
+    let first = no_wake(host.step(
         &fail_view,
         Event::Call {
             call: CallId(1),
             object: obj.clone(),
             request: CounterRequest::Get,
         },
-    );
+    ));
     assert_eq!(
         first,
         vec![Command::Reply {
@@ -317,14 +317,14 @@ fn b7_transient_read_error_recovers() {
         }]
     );
     // The engine works again: the next call must succeed.
-    let second = host.step(
+    let second = no_wake(host.step(
         &engine,
         Event::Call {
             call: CallId(2),
             object: obj,
             request: CounterRequest::Get,
         },
-    );
+    ));
     assert_eq!(
         second,
         vec![Command::Reply {
@@ -332,4 +332,53 @@ fn b7_transient_read_error_recovers() {
             result: Ok(0),
         }]
     );
+}
+
+/// The commands without `WakeAt` (the first step of a host always emits one, B9).
+fn no_wake<R>(cmds: Vec<Command<R>>) -> Vec<Command<R>> {
+    cmds.into_iter()
+        .filter(|c| !matches!(c, Command::WakeAt(_)))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// B8, B9 (found by the simulator's subagent, fixed by the maintainer)
+// ---------------------------------------------------------------------------
+
+/// B9: when the last alarm has fired, the host says it needs no more ticks. Before the fix,
+/// `WakeAt` could not say "none", so the driver kept a wake-up time in the past forever.
+#[test]
+fn b9_wakeat_none_after_last_alarm() {
+    let mut d = Driver::<AlarmObj>::new("alarm_obj");
+    d.call(1, b"a", AlarmObjRequest::SetAlarm(Timestamp(100)));
+    d.run_until_quiet();
+    assert_eq!(d.wake(), Some(Timestamp(100)));
+    d.tick(Timestamp(100));
+    d.run_until_quiet();
+    assert_eq!(d.wake(), None, "no alarm pending: no tick needed");
+    d.call(2, b"a", AlarmObjRequest::Get);
+    assert_eq!(d.replies.last().unwrap().1, Ok((1, false)), "the alarm fired once");
+}
+
+/// B8: an alarm that comes due while its object is busy must not make the host ask for ticks it
+/// cannot use (a real timer would spin), and must run as soon as the object is idle, without
+/// another tick.
+#[test]
+fn b8_busy_alarm_runs_when_idle_without_spinning() {
+    let mut d = Driver::<AlarmObj>::new("alarm_obj");
+    d.call(1, b"a", AlarmObjRequest::SetAlarm(Timestamp(100)));
+    d.run_until_quiet();
+    // A writing call keeps the object busy (its batch is not synced yet).
+    d.call(2, b"a", AlarmObjRequest::SetFailNextAlarm);
+    d.call(3, b"a", AlarmObjRequest::ClearFailFlag);
+    d.tick(Timestamp(100));
+    assert!(
+        d.wake().is_none_or(|t| t > Timestamp(100)),
+        "B8: no wake-up request for a due alarm of a busy object, got {:?}",
+        d.wake()
+    );
+    // Sync: the object becomes idle; the alarm turn must run in that same step, with no tick.
+    d.run_until_quiet();
+    d.call(4, b"a", AlarmObjRequest::Get);
+    assert_eq!(d.replies.last().unwrap().1, Ok((1, false)), "the alarm fired");
 }

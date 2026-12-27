@@ -101,8 +101,10 @@ pub enum Command<Resp> {
         /// The object.
         object: ObjectId,
     },
-    /// Send a `Tick` at or after `at`. A later `WakeAt` replaces earlier ones.
-    WakeAt(Timestamp),
+    /// The earliest time the host needs a `Tick`, or `None` if it needs none. Emitted
+    /// whenever it changes; the latest `WakeAt` replaces earlier ones. A `Tick` before that
+    /// time is harmless. (B9: an `Option`, so the host can say "no alarm pending".)
+    WakeAt(Option<Timestamp>),
 }
 
 /// Why a call failed.
@@ -145,6 +147,8 @@ pub struct Host<O: DurableObject> {
     objects: BTreeMap<ObjectId, ObjState<O>>,
     /// (alarm time, object) for every object with an alarm set, ascending (G7).
     alarm_index: BTreeSet<(Timestamp, ObjectId)>,
+    /// The last `WakeAt` emitted (`None`: none yet, so the first step always emits one).
+    wake_sent: Option<Option<Timestamp>>,
 }
 
 /// The state of one object: its instance, log position, and turn machinery.
@@ -305,6 +309,7 @@ impl<O: DurableObject> Host<O> {
             now,
             objects: BTreeMap::new(),
             alarm_index,
+            wake_sent: None,
         }
     }
 
@@ -357,7 +362,7 @@ impl<O: DurableObject> Host<O> {
         view: &dyn ReadView,
         event: Event<O::Request>,
     ) -> Vec<Command<O::Response>> {
-        match event {
+        let mut cmds = match event {
             Event::Call {
                 call,
                 object,
@@ -372,8 +377,18 @@ impl<O: DurableObject> Host<O> {
                 error: _,
             } => self.handle_apply_failed(object),
             Event::Reloaded { object } => self.handle_reloaded(view, object),
-            Event::Tick { now } => self.handle_tick(view, now),
+            Event::Tick { now } => self.handle_tick(now),
+        };
+        // After every event: run the due alarms of idle objects (an object that just became
+        // idle may have one waiting, B8), then tell the driver when to tick next if that
+        // changed (B4, B9).
+        cmds.extend(self.fire_due(view));
+        let wake = self.next_wake();
+        if self.wake_sent != Some(wake) {
+            self.wake_sent = Some(wake);
+            cmds.push(Command::WakeAt(wake));
         }
+        cmds
     }
 
     // ------------------------------------------------------------------
@@ -486,11 +501,9 @@ impl<O: DurableObject> Host<O> {
         // Ask the driver to apply this durable record to the engine (may lag, I4).
         cmds.push(Command::Apply(record));
 
-        // Keep the alarm index in sync with the committed alarm (G7) and emit
-        // WakeAt when the earliest alarm changed (B4).
-        if let Some(wake) = self.update_alarm(&object, old_alarm, new_alarm) {
-            cmds.push(wake);
-        }
+        // Keep the alarm index in sync with the committed alarm (G7). `step` emits the
+        // WakeAt (B4, B9).
+        self.update_alarm(&object, old_alarm, new_alarm);
 
         // Drain queued calls while the object is Idle (strict mode, G2). A read-only
         // or failed turn returns the object to Idle; we must keep draining (B1).
@@ -602,8 +615,7 @@ impl<O: DurableObject> Host<O> {
         // update_alarm here because the index may be empty even when
         // state.alarm matches: handle_tick removes the entry before the
         // turn commits, and a SyncFailed means it was never re-inserted.
-        let mut cmds = Vec::new();
-        let old_earliest = self.alarm_index.iter().next().map(|(ts, _)| *ts);
+        let cmds = Vec::new();
         // Remove any stale entry for this object.
         if let Some(ts) = state.alarm {
             self.alarm_index.remove(&(ts, object.clone()));
@@ -612,45 +624,14 @@ impl<O: DurableObject> Host<O> {
         if let Some(ts) = new_alarm {
             self.alarm_index.insert((ts, object.clone()));
         }
-        let new_earliest = self.alarm_index.iter().next().map(|(ts, _)| *ts);
-        if new_earliest != old_earliest {
-            if let Some(ts) = new_earliest {
-                cmds.push(Command::WakeAt(ts));
-            }
-        }
+        // `step` emits the WakeAt (B4, B9).
         cmds
     }
 
-    fn handle_tick(&mut self, view: &dyn ReadView, now: Timestamp) -> Vec<Command<O::Response>> {
-        self.now = now;
-
-        // Alarms due at or before `now`, ascending by (time, object) (G7).
-        let due: Vec<(Timestamp, ObjectId)> = self
-            .alarm_index
-            .iter()
-            .take_while(|(ts, _)| *ts <= now)
-            .cloned()
-            .collect();
-
-        let mut cmds = Vec::new();
-        for (ts, object) in due {
-            self.alarm_index.remove(&(ts, object.clone()));
-            let busy = self
-                .objects
-                .get(&object)
-                .is_some_and(|s| !matches!(s.mode, ObjMode::Idle));
-            if busy {
-                // Busy: re-insert so the alarm is re-checked on a later tick (G7).
-                self.alarm_index.insert((ts, object));
-                continue;
-            }
-            cmds.extend(self.run_alarm_turn(view, &object));
-        }
-
-        if let Some((ts, _)) = self.alarm_index.iter().next() {
-            cmds.push(Command::WakeAt(*ts));
-        }
-        cmds
+    fn handle_tick(&mut self, now: Timestamp) -> Vec<Command<O::Response>> {
+        // Time never goes backwards (the Event::Tick contract); due alarms run in `step`.
+        self.now = self.now.max(now);
+        Vec::new()
     }
 
     // ------------------------------------------------------------------
@@ -858,37 +839,69 @@ impl<O: DurableObject> Host<O> {
         let retry = Timestamp(self.now.0.saturating_add(self.config.alarm_retry_ms));
         let old_alarm = self.objects.get(object).and_then(|s| s.alarm);
         // Keep state.alarm in sync with the index (B3).
-        let _ = self.update_alarm(object, old_alarm, Some(retry));
+        self.update_alarm(object, old_alarm, Some(retry));
     }
 
-    /// Updates `state.alarm` and the alarm index for `object`.
-    /// Returns a `WakeAt` command when the earliest index entry changed (B4).
+    /// Updates `state.alarm` and the alarm index for `object` (B3: one source of truth).
     fn update_alarm(
         &mut self,
         object: &ObjectId,
         old_alarm: Option<Timestamp>,
         new_alarm: Option<Timestamp>,
-    ) -> Option<Command<O::Response>> {
+    ) {
         if old_alarm == new_alarm {
-            return None;
+            return;
         }
-        let old_earliest = self.alarm_index.iter().next().map(|(ts, _)| *ts);
         if let Some(ts) = old_alarm {
             self.alarm_index.remove(&(ts, object.clone()));
         }
         if let Some(ts) = new_alarm {
             self.alarm_index.insert((ts, object.clone()));
         }
-        // Update state.alarm so it is always the single source of truth (B3).
         if let Some(state) = self.objects.get_mut(object) {
             state.alarm = new_alarm;
         }
-        let new_earliest = self.alarm_index.iter().next().map(|(ts, _)| *ts);
-        if new_earliest != old_earliest {
-            new_earliest.map(Command::WakeAt)
-        } else {
-            None
+    }
+
+    /// Whether `object` is running or reloading (its due alarm must wait, B8).
+    fn is_busy(&self, object: &ObjectId) -> bool {
+        self.objects
+            .get(object)
+            .is_some_and(|s| !matches!(s.mode, ObjMode::Idle))
+    }
+
+    /// Runs the alarm turn of every **idle** object whose alarm is due (G7). A due alarm of a
+    /// busy object stays in the index and runs at the end of the step that makes the object
+    /// idle again (B8), never by spinning on ticks.
+    fn fire_due(&mut self, view: &dyn ReadView) -> Vec<Command<O::Response>> {
+        let now = self.now;
+        let due: Vec<(Timestamp, ObjectId)> = self
+            .alarm_index
+            .iter()
+            .take_while(|(ts, _)| *ts <= now)
+            .filter(|(_, o)| !self.is_busy(o))
+            .cloned()
+            .collect();
+        let mut cmds = Vec::new();
+        for (ts, object) in due {
+            // An earlier alarm turn in this loop cannot have changed this object's entry:
+            // each object has one entry. Check anyway, so a stale entry is never run twice.
+            if !self.alarm_index.contains(&(ts, object.clone())) || self.is_busy(&object) {
+                continue;
+            }
+            self.alarm_index.remove(&(ts, object.clone()));
+            cmds.extend(self.run_alarm_turn(view, &object));
         }
+        cmds
+    }
+
+    /// The time of the next `Tick` the host needs: the earliest alarm that is in the future, or
+    /// due on an idle object. Due alarms of busy objects need no tick (B8).
+    fn next_wake(&self) -> Option<Timestamp> {
+        self.alarm_index
+            .iter()
+            .find(|(ts, o)| *ts > self.now || !self.is_busy(o))
+            .map(|(ts, _)| *ts)
     }
 }
 
