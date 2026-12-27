@@ -54,6 +54,9 @@ version = "0.0.0"
 [[package]]
 name = "clifton-sim"
 version = "0.0.0"
+dependencies = [
+ "clifton-log-file",
+]
 
 [[package]]
 name = "clifton-storage"

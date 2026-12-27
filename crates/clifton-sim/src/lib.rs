@@ -1,10 +1,10 @@
-//! Simulated drivers: seeded scheduler, fake disk/bucket/clock/network.
+//! The deterministic simulator (ARCHITECTURE.md §11.2, `docs/design/m2-simulator.md`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn it_works() {}
-}
+pub mod fs;
+pub mod rng;
+
+pub use fs::{FsFaults, FsStats, SimFs};
+pub use rng::{Ppm, SimRng};

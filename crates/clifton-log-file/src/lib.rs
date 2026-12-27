@@ -1,10 +1,10 @@
-//! `LogStore`, local: one shared write-ahead log file per process, carrying records for many objects.
+//! The local, file-based [`LogStore`](clifton_storage::LogStore) for embedded mode
+//! (ARCHITECTURE.md §7.3, M2 design S1, S4–S6). It never touches `std::fs` directly: it is written
+//! against the [`Fs`] trait, so the simulator can run it on a simulated disk.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn it_works() {}
-}
+pub mod fs;
+
+pub use fs::{Fs, FsError};

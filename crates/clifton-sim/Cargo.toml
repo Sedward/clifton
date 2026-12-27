@@ -8,3 +8,6 @@ rust-version.workspace = true
 
 [lints]
 workspace = true
+[dependencies]
+# The Fs trait that SimFs implements. Workspace crate, not a new external dependency.
+clifton-log-file = { path = "../clifton-log-file" }

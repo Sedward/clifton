@@ -1,7 +1,7 @@
 # M2: the deterministic simulator (draft for review)
 
-Status: **draft, awaiting review.** Decisions are numbered S1–S14; open questions for Seth are
-Q1–Q4 at the end. Nothing here is implemented yet.
+Status: **accepted** (Seth, after review: decisions follow the recommendations in §4). Decisions
+are numbered S1–S14; §4 records how Q1–Q4 were resolved.
 
 M2 delivers:
 
@@ -50,21 +50,9 @@ event happens next.
 
 `clifton-log-file` never touches `std::fs`. It takes a filesystem:
 
-```rust
-/// A tiny POSIX-like filesystem: just what an append-only log needs.
-pub trait Fs {
-    type File;
-    fn create(&mut self, path: &str) -> Result<Self::File, FsError>; // fails if exists
-    fn open(&mut self, path: &str) -> Result<Self::File, FsError>;
-    fn append(&mut self, f: &mut Self::File, data: &[u8]) -> Result<(), FsError>;
-    fn read_all(&mut self, f: &mut Self::File) -> Result<Vec<u8>, FsError>;
-    fn truncate(&mut self, f: &mut Self::File, len: u64) -> Result<(), FsError>;
-    fn sync(&mut self, f: &mut Self::File) -> Result<(), FsError>;      // fsync(file)
-    fn sync_dir(&mut self, dir: &str) -> Result<(), FsError>;           // fsync(dir)
-    fn list(&mut self, dir: &str) -> Result<Vec<String>, FsError>;      // sorted
-    fn remove(&mut self, path: &str) -> Result<(), FsError>;
-}
-```
+The trait is path-based (no file handles) and lives in `crates/clifton-log-file/src/fs.rs`:
+create, exists, append, read, size, truncate, sync, sync_dir, list, remove. Directories are
+implicit (the part of a path before its last `/`).
 
 `StdFs` (real files) lives in `clifton-runtime` (M8 tests it against real disks). `SimFs` lives in
 `clifton-sim`. *Why:* the log's framing, torn-tail handling and fsync discipline are exactly the
@@ -82,7 +70,8 @@ Each directory has durable and cached entries.
 | `sync(file)` | cached bytes become durable (unless a fault fires) |
 | `create`, `remove` | change cached directory entries only |
 | `sync_dir(dir)` | cached entries become durable |
-| crash | cached state is rebuilt from durable state, plus what the crash model keeps |
+| **power loss** | cached state is rebuilt from durable state, plus what the crash model keeps |
+| **process restart** | nothing: the page cache belongs to the kernel and survives a process exit |
 
 **Crash model** (per file, independently, chosen by the RNG):
 - keep none of the pending writes, or
@@ -99,26 +88,46 @@ arbitrary subset.
 When an injected fault makes `sync(file)` fail, SimFs does what Linux did before 2018 (and in part
 still does):
 - the call returns `EIO`;
-- each pending write is randomly **kept or dropped from the durable state**, but stays in the cache,
-  so reads still return it;
+- a random **prefix** of the pending writes reaches the durable state (the last one possibly torn),
+  but **all** of them stay in the cache, so reads still return them;
 - the pending writes are marked clean, so the **next `sync` succeeds** without them.
 
 So after a failed fsync, reading the file shows data that may not be on disk, and a retried fsync
-lies. The only safe response is the one PostgreSQL adopted: **restart and recover from what is
-really durable.** Hence S4.
+lies. Hence S4.
 
-### S4. `Reload` with a file log means a process restart
+### S4. After a failed sync, the log rewinds to its last good sync
 
-M1's `Command::Reload` asks the driver to make the engine reflect the durable log. With the file
-log the driver cannot know what is durable after a failed fsync (S3), so the sim driver (and later
-the real runtime) handles `Reload` by **restarting the process**: drop the cache (a crash of
-the page cache, not of the disk), reopen the log, run `recover`, start a new `Host`. Calls in
-flight get no reply, exactly as in a real crash. The real runtime will do the same by exiting and
-relying on the supervisor (A6).
+M1's `Command::Reload` asks the driver to make the engine reflect the durable log. With a file log,
+re-reading the files is wrong after a failed fsync (S3): the page cache still holds records that
+may not be on disk. **Restarting the process is not enough either**, because the page cache
+survives a process restart. (A first draft of this document said "restart", and was wrong.)
 
-This is the first M2 finding before writing any code, and it gets a mutant:
-`mutant_reload_from_page_cache` (reload by re-reading files without a restart). The checkers must
-catch it.
+What the log does know is the length of each segment at its **last successful sync**: everything up
+to there is durable. So `Reload` is handled by **rewinding**:
+
+1. `FileLog::rewind()`: truncate the current segment to its last synced length (and delete any
+   segment created after the last successful sync), then `sync` and `sync_dir`. If that sync fails
+   too, the disk is not usable: the process stops (a fatal error; the supervisor restarts it, A6).
+2. Rebuild the engine from the log (`recover`), then feed `Reloaded`.
+
+**The log is poisoned until it rewinds.** The log is shared by all objects, so after one failed
+sync, every `append` and `sync` fails (`StorageError::Io("log poisoned")`) until `rewind`. Without
+this, another object could append after the failure, get a "successful" (lying, S3) sync and an
+acknowledgement, and then be cut off by the rewind: a lost acknowledged write. The driver turns the
+errors into `SyncFailed` for every object with pending appends, and handles every `Reload` with a
+rewind (a no-op if the log is not poisoned).
+
+Every record that is dropped belonged to a turn whose caller got `Indeterminate` or no reply, so
+nothing acknowledged is lost. Afterwards, cached and durable bytes agree again, so new appends cannot
+land after a hole.
+
+**Known limitation** (documented, not tested by default): if the process is killed between the
+failed sync and the rewind, the restarted process reads the cache and cannot know what is durable.
+PostgreSQL has the same window. A swarm option `kill_after_sync_failure` (off in the corpus)
+demonstrates it, the way a "lying fsync" mode would.
+
+Mutant: `mutant_reload_from_page_cache` (reload by re-reading the files without rewinding). The
+checkers must catch it: a later power loss leaves a hole followed by acknowledged records.
 
 ### S5. Log record format and torn-tail rule
 
@@ -212,7 +221,8 @@ change in the code under test. They are written by the maintainer, not by implem
 | `mutant_ack_before_fsync` | core | `g5_output_gate`, `g4_durable_acks` |
 | `mutant_reads_skip_overlay` | core | `g2_g6_linearizable` |
 | `mutant_ignore_sync_error` (treat `SyncFailed` as `Synced`) | core | `g4_durable_acks` |
-| `mutant_reload_from_page_cache` (S4) | sim driver | `g4_durable_acks` |
+| `mutant_reload_from_page_cache` (S4) | log-file | `g4_durable_acks` |
+| `mutant_no_poison` (S4: keep accepting appends after a failed sync) | log-file | `g4_durable_acks` |
 | `mutant_skip_crc` | log-file | `g4_durable_acks` (bit flips) |
 | `mutant_skip_dir_fsync` | log-file | `g4_durable_acks` (segment vanishes) |
 | `mutant_no_tail_truncate` | log-file | `g4_durable_acks` / recovery error after the next crash |
@@ -252,8 +262,8 @@ is caught**, and CI runs it. This is how we test the tests.
 | Task | Who | Content |
 |------|-----|---------|
 | T1 | maintainer | Skeletons: `Fs`, `SimFs` API, `SimRng`, history types, checker trait, mutant feature names. |
-| T2 | subagent | `SimRng` + `SimFs` with unit tests of every row of S2 and S3. **Reviewed line by line**: SimFs is the fault model, so a bug in it hides bugs everywhere. |
-| T3 | subagent | `clifton-log-file`: CRC32C, record codec (+ proptest round-trip), `FileLog<F: Fs>: LogStore`, recovery per S5, segments per S6. |
+| T2 | maintainer | `SimRng` + `SimFs` with unit tests of every row of S2 and S3 (Q4). |
+| T3 | subagent | `clifton-log-file`: CRC32C, record codec (+ proptest round-trip), `FileLog<F: Fs>: LogStore`, recovery per S5, segments per S6, `rewind` per S4. |
 | T4 | subagent | The sim driver and scheduler (S4, S6, S9), workload (S10), history (S11). |
 | T5 | maintainer | The checkers (S11) and the mutants (S12). |
 | T6 | subagent | CLI (run / replay / shrink), corpus test, `scripts/mutants.sh`, CI jobs. |
@@ -261,26 +271,15 @@ is caught**, and CI runs it. This is how we test the tests.
 
 ---
 
-## 4. Open questions for Seth
+## 4. Resolved questions
 
-**Q1. Prefix crash model or arbitrary subset?** Real filesystems can persist a later write and not
-an earlier one (for example ext4 with `data=writeback`). With an arbitrary subset, a crash can leave
-a hole of zeros followed by a valid record. S5 calls that corruption, so recovery would fail on data
-that was never acknowledged: a false alarm. The fixes are known but cost something: (a) write the
-durable length into a small header file and `fsync` it (doubles fsyncs), or (b) accept a hole if
-every record after it is newer than the last durable checkpoint of its object (complex). The
-recommendation is to start with the prefix model, state it as an assumption, and come back to this
-later. It's a good blog post: "what if the filesystem reorders?"
+Seth asked for the recommendations to be adopted; revisit them when the project has taught us more.
 
-**Q2. Bit flips in the very last record.** A flip in the final, acknowledged record looks exactly
-like a torn tail, so recovery truncates it and the write is lost silently. The rule in S5 cannot
-tell the two apart. Recommendation for M2: bit flips are injected only into records that have a
-later valid record, and the limitation is documented in `spec/invariants.md` under A3. The real fix
-(redundant headers, like TigerBeetle's) is a later milestone.
-
-**Q3. Corpus size and speed.** 256 seeds per `cargo test` is a guess; we'll tune it after T4 so the
-corpus stays under a minute in debug builds.
-
-**Q4. Should T2 (SimFs) be written by the maintainer instead of a subagent?** It is the fault model,
-which makes it closer to a checker than to code under test. The recommendation is to delegate it
-with a precise spec and review it line by line, but writing it ourselves is the safer choice.
+- **Q1. Crash model:** a **prefix** of pending writes per file, the last possibly torn. Stated as an
+  assumption (refines A2). Filesystems that reorder appends are future work and a blog post.
+- **Q2. Bit flips:** injected only into records that have a later valid record (detectable). The
+  limitation (a flip in the final record looks like a torn tail) goes into `spec/invariants.md`
+  under A3. Redundant headers are a later milestone.
+- **Q3. Corpus size:** tuned after T4 so the corpus stays under a minute in debug builds.
+- **Q4. SimFs:** written by the **maintainer** (task T2 moves from subagent to maintainer). It is the
+  fault model: a bug in it would hide bugs everywhere.
