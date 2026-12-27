@@ -138,6 +138,48 @@ fn b5_alarm_survives_sync_failure() {
 }
 
 // ---------------------------------------------------------------------------
+// I4: ApplyFailed triggers Reload (design point from m1-review.md)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn i4_apply_failure_reloads() {
+    let mut d = Driver::<Counter>::new("counter");
+
+    // call1: Incr (writing), sync → committed, Apply emitted.
+    d.call(1, b"a", CounterRequest::Incr);
+    d.sync_all();
+
+    // call2: Incr — starts immediately (object is Idle), commits Append(lsn=2).
+    d.call(2, b"a", CounterRequest::Incr);
+
+    // Now fail the engine apply for call1's record.
+    d.fail_next_apply();
+    d.apply_all();
+
+    // The host should emit Reload (i4).
+    let has_reload = d.trace.iter().any(|e| e.starts_with("C:Reload"));
+    assert!(has_reload, "i4: ApplyFailed should trigger Reload");
+
+    // call2 (the in-flight writing turn) should get Indeterminate.
+    let call2_reply = d.replies.iter().find(|(cid, _)| *cid == CallId(2));
+    assert!(
+        matches!(call2_reply, Some((_, Err(CallError::Indeterminate)))),
+        "i4: in-flight writing turn should get Indeterminate, got {:?}",
+        call2_reply
+    );
+
+    // After Reloaded, the object is functional and sees durable data (lsn=1).
+    d.call(3, b"a", CounterRequest::Get);
+    d.sync_all();
+    let last = d.replies.last().expect("Get should reply");
+    assert_eq!(
+        last.1,
+        Ok(1),
+        "i4: after reload, counter should be 1 (only the synced Incr survived)"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // B1: queue drains after a read-only turn
 // ---------------------------------------------------------------------------
 

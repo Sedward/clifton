@@ -13,6 +13,25 @@ commit `1cd3568`). Each bug gets a regression test that **fails before the fix**
 | B6 | Storage read errors are swallowed (`applied_lsn(..).unwrap_or_else(\|_\| Lsn(1))`, `alarm(..).ok().flatten()`), which would restart LSNs at 1 or forget an alarm. Fix: never guess; reply `Unavailable` (or stay `Reloading` and re-emit `Reload`). | G4, G9 | `b6_engine_read_error_is_unavailable` | fixed (test failed before, passes after) |
 | B7 | Found in review of the B6 fix: a read error set a sticky `read_error` flag that only a reload cleared, and nothing triggered a reload, so one transient error made the object unavailable forever. Fix (by the maintainer): `object()` is fallible and creates no state on error, so the next input retries; creating state also makes the alarm index mirror the stored alarm. | G7, G10 | `b7_transient_read_error_recovers` | fixed |
 
-Open design point: `Event::ApplyFailed` is ignored. Reads stay correct because the overlay
-keeps the record, but the engine never catches up. Proposal: treat it like `SyncFailed`'s
-recovery path and emit `Reload`.
+Resolved design point: `Event::ApplyFailed` was ignored, so the engine never caught up. It now
+follows the `SyncFailed` recovery path (`Reload`). Test: `i4_apply_failure_reloads`.
+
+## Review of the acceptance tests
+
+The nine acceptance tests pass, and the G3, G4 and G5 tests were mutation-checked by the
+subagent. Three were weaker than their names: `g4_ack_implies_durable` never crashes (it
+checks reply ordering, i.e. G5 again), `prop_g2_state_equals_log_replay` runs a single turn,
+and `prop_g6_read_your_writes` starts from an empty state, so the overlay over a lagging
+engine (I4) was never read.
+
+The maintainer added `tests/model.rs::model_random_schedules_match`: random schedules of
+calls to three objects, syncs, lagging engine applies, and crashes (with and without the
+engine's state), checking every reply and every recovered state against a model. It caught
+both mutants tried by hand:
+
+| Mutant | Caught |
+|--------|--------|
+| reads ignore the overlay (I4) | yes |
+| reply emitted at append time, before `Synced` (G4/G5) | yes (lost acked write after crash) |
+
+These mutants become automated `mutant_*` features in M2.

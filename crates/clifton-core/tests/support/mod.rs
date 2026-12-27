@@ -1,4 +1,5 @@
-//! Reusable test driver for [`Host`], plus a simple [`Counter`] object.
+//! Reusable test driver for [`Host`], plus simple test objects: [`Counter`],
+//! [`AlarmObj`], and [`KvObj`] (for property tests).
 //!
 //! The driver owns a `Host<O>`, a `MemEngine`, a `MemLog`, and the current time.
 //! It executes commands emitted by the host against the in-memory storage and
@@ -40,6 +41,8 @@ pub struct Driver<O: DurableObject> {
     pending_applies: Vec<LogRecord>,
     /// Latest [`Command::WakeAt`].
     wake: Option<Timestamp>,
+    /// When true, the next engine apply fails with an injected error.
+    fail_next_apply: bool,
     /// Every command emitted by the host (`"C:…"`) and every event fed to it
     /// (`"E:…"`), in order, `Debug`-formatted.
     pub trace: Vec<String>,
@@ -78,7 +81,31 @@ where
             pending_applies: Vec::new(),
             wake: None,
             trace: Vec::new(),
+            fail_next_apply: false,
         }
+    }
+
+    /// Simulates a process crash and restart: unsynced log records are lost, every
+    /// in-flight call is forgotten (its caller never gets a reply), and a new host is
+    /// started after recovery. With `keep_engine`, the engine keeps what it applied
+    /// (it only ever applied durable records); otherwise it starts empty and is
+    /// rebuilt from the log alone (G4, G8).
+    pub fn crash_and_restart(&mut self, keep_engine: bool) {
+        self.log.crash();
+        if !keep_engine {
+            self.engine = MemEngine::new();
+        }
+        clifton_storage::recover(&mut self.engine, &self.log).unwrap();
+        let alarms = self.engine.alarms().unwrap();
+        let config = Config {
+            class: self.class_name.clone(),
+            alarm_retry_ms: 1000,
+        };
+        self.host = Host::new(config, self.now, alarms);
+        self.pending_syncs.clear();
+        self.pending_applies.clear();
+        self.fail_next_apply = false;
+        self.trace.push("E:crash_and_restart".into());
     }
 
     /// Feeds an [`Event::Call`] to the host and processes the resulting commands.
@@ -98,6 +125,12 @@ where
     #[allow(dead_code)]
     pub fn fail_next_sync(&mut self) {
         self.log.set_next_sync_fails();
+    }
+
+    /// Makes the next engine apply fail with an injected error.
+    #[allow(dead_code)]
+    pub fn fail_next_apply(&mut self) {
+        self.fail_next_apply = true;
     }
 
     /// Calls [`MemLog::sync`]; on success feeds [`Event::Synced`] for every object
@@ -134,6 +167,16 @@ where
     pub fn apply_all(&mut self) {
         let records: Vec<LogRecord> = std::mem::take(&mut self.pending_applies);
         for record in records {
+            if self.fail_next_apply {
+                self.fail_next_apply = false;
+                let event = Event::ApplyFailed {
+                    object: record.object,
+                    lsn: record.lsn,
+                    error: clifton_storage::StorageError::Io("injected apply fault".into()),
+                };
+                self.feed_event(event);
+                continue;
+            }
             match self.engine.apply(&record) {
                 Ok(()) => {
                     let event = Event::Applied {
@@ -166,6 +209,18 @@ where
     #[allow(dead_code)]
     pub fn wake(&self) -> Option<Timestamp> {
         self.wake
+    }
+
+    /// A reference to the engine for state comparisons.
+    #[allow(dead_code)]
+    pub fn engine(&self) -> &MemEngine {
+        &self.engine
+    }
+
+    /// A reference to the log for inspecting durable records.
+    #[allow(dead_code)]
+    pub fn log(&self) -> &MemLog {
+        &self.log
     }
 
     /// Repeats [`sync_all`](Self::sync_all) + [`apply_all`](Self::apply_all) until
@@ -354,4 +409,167 @@ impl DurableObject for AlarmObj {
             Ok(())
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// KvObj – a key-value object for property tests
+// ---------------------------------------------------------------------------
+
+/// One operation within a [`KvObj`] turn.
+#[derive(Clone, Debug)]
+pub enum KvOp {
+    /// Set `key` to `value`.
+    Put { key: Vec<u8>, value: Vec<u8> },
+    /// Remove `key`.
+    Delete { key: Vec<u8> },
+    /// Remove keys in `[start, end)`.
+    DeleteRange { start: Vec<u8>, end: Vec<u8> },
+    /// Read `key`.
+    Get { key: Vec<u8> },
+    /// List keys in `[start, end)`, up to `limit`.
+    List {
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+    },
+    /// Return an error (tests G3).
+    Fail,
+    /// Panic (tests G3).
+    Panic,
+}
+
+/// The result of one [`KvOp`] within a turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KvResult {
+    /// Result of [`KvOp::Get`].
+    Get(Option<Vec<u8>>),
+    /// Result of [`KvOp::List`].
+    List(Vec<(Vec<u8>, Vec<u8>)>),
+    /// Result of a write op or a no-op.
+    Ok,
+}
+
+/// A key-value durable object whose [`Request`] is a list of [`KvOp`]s. Useful for
+/// property tests: a single turn can mix reads and writes, and the results can be
+/// compared against a local [`std::collections::BTreeMap`] model (G6).
+pub struct KvObj;
+
+impl DurableObject for KvObj {
+    type Request = Vec<KvOp>;
+    type Response = Vec<KvResult>;
+
+    fn activate(_ctx: &Ctx<'_>) -> Result<Self, ObjectError> {
+        Ok(KvObj)
+    }
+
+    fn handle(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        ops: Self::Request,
+    ) -> Result<Self::Response, ObjectError> {
+        let mut results = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                KvOp::Put { key, value } => {
+                    ctx.put(&key, &value);
+                    results.push(KvResult::Ok);
+                }
+                KvOp::Delete { key } => {
+                    ctx.delete(&key);
+                    results.push(KvResult::Ok);
+                }
+                KvOp::DeleteRange { start, end } => {
+                    ctx.delete_range(&start, &end);
+                    results.push(KvResult::Ok);
+                }
+                KvOp::Get { key } => {
+                    let val = ctx.get(&key)?;
+                    results.push(KvResult::Get(val));
+                }
+                KvOp::List { start, end, limit } => {
+                    use std::ops::Bound;
+                    let range = clifton_storage::KeyRange {
+                        start: if start.is_empty() {
+                            Bound::Unbounded
+                        } else {
+                            Bound::Included(start.clone())
+                        },
+                        end: if end.is_empty() {
+                            Bound::Unbounded
+                        } else {
+                            Bound::Excluded(end.clone())
+                        },
+                    };
+                    let entries = ctx.list(&range, limit)?;
+                    results.push(KvResult::List(entries));
+                }
+                KvOp::Fail => {
+                    return Err(ObjectError::App("injected failure".into()));
+                }
+                KvOp::Panic => {
+                    panic!("injected panic");
+                }
+            }
+        }
+        Ok(results)
+    }
+}
+
+/// Apply a list of [`KvOp`]s to a local [`std::collections::BTreeMap`] model and
+/// return the expected results. Used as the oracle for read-your-writes (G6).
+pub fn model_kv_ops(ops: &[KvOp]) -> Vec<KvResult> {
+    let mut map: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = std::collections::BTreeMap::new();
+    let mut results = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            KvOp::Put { key, value } => {
+                map.insert(key.clone(), value.clone());
+                results.push(KvResult::Ok);
+            }
+            KvOp::Delete { key } => {
+                map.remove(key);
+                results.push(KvResult::Ok);
+            }
+            KvOp::DeleteRange { start, end } => {
+                let keys: Vec<Vec<u8>> = map
+                    .keys()
+                    .filter(|k| k.as_slice() >= start.as_slice() && k.as_slice() < end.as_slice())
+                    .cloned()
+                    .collect();
+                for k in keys {
+                    map.remove(&k);
+                }
+                results.push(KvResult::Ok);
+            }
+            KvOp::Get { key } => {
+                results.push(KvResult::Get(map.get(key).cloned()));
+            }
+            KvOp::List { start, end, limit } => {
+                let entries: Vec<_> = map
+                    .iter()
+                    .filter(|(k, _)| {
+                        let after_start = if start.is_empty() {
+                            true
+                        } else {
+                            k.as_slice() >= start.as_slice()
+                        };
+                        let before_end = if end.is_empty() {
+                            true
+                        } else {
+                            k.as_slice() < end.as_slice()
+                        };
+                        after_start && before_end
+                    })
+                    .take(*limit)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                results.push(KvResult::List(entries));
+            }
+            KvOp::Fail | KvOp::Panic => {
+                // Model doesn't simulate failures; just stop.
+                break;
+            }
+        }
+    }
+    results
 }

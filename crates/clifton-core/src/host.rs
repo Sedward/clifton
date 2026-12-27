@@ -366,7 +366,11 @@ impl<O: DurableObject> Host<O> {
             Event::Synced { object, upto } => self.handle_synced(view, object, upto),
             Event::SyncFailed { object, error } => self.handle_sync_failed(object, error),
             Event::Applied { object, lsn } => self.handle_applied(object, lsn),
-            Event::ApplyFailed { .. } => Vec::new(),
+            Event::ApplyFailed {
+                object,
+                lsn: _,
+                error: _,
+            } => self.handle_apply_failed(object),
             Event::Reloaded { object } => self.handle_reloaded(view, object),
             Event::Tick { now } => self.handle_tick(view, now),
         }
@@ -513,6 +517,14 @@ impl<O: DurableObject> Host<O> {
         error: StorageError,
     ) -> Vec<Command<O::Response>> {
         let _ = error;
+        self.poison_object(object)
+    }
+
+    /// Shared recovery path for [`Event::SyncFailed`] (I3) and
+    /// [`Event::ApplyFailed`] (i4): reply [`CallError::Indeterminate`] to any
+    /// in-flight writing turn, [`CallError::Unavailable`] to queued calls, drop
+    /// the instance and overlay, and emit [`Command::Reload`].
+    fn poison_object(&mut self, object: ObjectId) -> Vec<Command<O::Response>> {
         let Some(state) = self.objects.get_mut(&object) else {
             return Vec::new();
         };
@@ -520,9 +532,7 @@ impl<O: DurableObject> Host<O> {
         let mut cmds = Vec::new();
         if let ObjMode::Writing {
             pending_call: Some(cid),
-            pending_lsn: _,
-            pending_result: _,
-            pending_batch: _,
+            ..
         } = &state.mode
         {
             cmds.push(Command::Reply {
@@ -543,6 +553,13 @@ impl<O: DurableObject> Host<O> {
         state.mode = ObjMode::Reloading;
         cmds.push(Command::Reload { object });
         cmds
+    }
+
+    /// Handles [`Event::ApplyFailed`] the same way as [`Event::SyncFailed`]'s
+    /// recovery path: the engine is out of sync with the durable log, so the
+    /// object must reload (i4).
+    fn handle_apply_failed(&mut self, object: ObjectId) -> Vec<Command<O::Response>> {
+        self.poison_object(object)
     }
 
     fn handle_applied(&mut self, object: ObjectId, lsn: Lsn) -> Vec<Command<O::Response>> {
