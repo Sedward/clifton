@@ -6,6 +6,7 @@
 //! tests can assert gate ordering (G4, G5).
 
 #![allow(clippy::unwrap_used)]
+#![allow(dead_code)]
 
 use std::collections::BTreeSet;
 use std::fmt::Debug;
@@ -51,13 +52,20 @@ where
 {
     /// Creates a driver for a host serving `class_name`, at time 0, with no alarms.
     pub fn new(class_name: &str) -> Self {
+        Self::new_with_alarms(class_name, Timestamp(0), vec![])
+    }
+
+    /// Creates a driver with explicit alarms (for testing recovery, B2).
+    pub fn new_with_alarms(
+        class_name: &str,
+        now: Timestamp,
+        alarms: Vec<(ObjectId, Timestamp)>,
+    ) -> Self {
         let config = Config {
             class: class_name.to_string(),
             alarm_retry_ms: 1000,
         };
-        let now = Timestamp(0);
         let engine = MemEngine::new();
-        let alarms = engine.alarms().unwrap();
         let host = Host::new(config, now, alarms);
         Self {
             host,
@@ -275,4 +283,75 @@ fn read_u64(ctx: &Ctx<'_>, key: &[u8]) -> Result<u64, ObjectError> {
         None => 0,
     };
     Ok(val)
+}
+
+// ---------------------------------------------------------------------------
+// AlarmObj – a test object for alarm-related tests (B2-B5)
+// ---------------------------------------------------------------------------
+
+/// Requests for the [`AlarmObj`] durable object.
+#[derive(Debug)]
+pub enum AlarmObjRequest {
+    /// Set an alarm at the given time.
+    SetAlarm(Timestamp),
+    /// Delete any existing alarm.
+    DeleteAlarm,
+    /// Set the "fail next alarm" flag (the next alarm turn fails).
+    SetFailNextAlarm,
+    /// Clear the "fail next alarm" flag.
+    ClearFailFlag,
+    /// Return alarm metadata: (alarm_count, fail_next_alarm).
+    Get,
+}
+
+/// An object for testing alarms. The alarm handler records each firing under
+/// `b"alarm_count"` and can be made to fail by writing `b"1"` under `b"fail"`.
+pub struct AlarmObj;
+
+impl DurableObject for AlarmObj {
+    type Request = AlarmObjRequest;
+    type Response = (u64, bool);
+
+    fn activate(_ctx: &Ctx<'_>) -> Result<Self, ObjectError> {
+        Ok(AlarmObj)
+    }
+
+    fn handle(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        req: Self::Request,
+    ) -> Result<Self::Response, ObjectError> {
+        match req {
+            AlarmObjRequest::SetAlarm(ts) => {
+                ctx.set_alarm(ts);
+                Ok((read_u64(ctx, b"alarm_count")?, read_u64(ctx, b"fail")? != 0))
+            }
+            AlarmObjRequest::DeleteAlarm => {
+                ctx.delete_alarm();
+                Ok((read_u64(ctx, b"alarm_count")?, read_u64(ctx, b"fail")? != 0))
+            }
+            AlarmObjRequest::SetFailNextAlarm => {
+                ctx.put(b"fail", &1u64.to_be_bytes());
+                Ok((read_u64(ctx, b"alarm_count")?, true))
+            }
+            AlarmObjRequest::ClearFailFlag => {
+                ctx.put(b"fail", &0u64.to_be_bytes());
+                Ok((read_u64(ctx, b"alarm_count")?, false))
+            }
+            AlarmObjRequest::Get => {
+                Ok((read_u64(ctx, b"alarm_count")?, read_u64(ctx, b"fail")? != 0))
+            }
+        }
+    }
+
+    fn alarm(&mut self, ctx: &mut Ctx<'_>) -> Result<(), ObjectError> {
+        if read_u64(ctx, b"fail")? != 0 {
+            // Do NOT clear the fail flag here: on Err the batch is discarded (G3).
+            Err(ObjectError::App("alarm failed".into()))
+        } else {
+            let count = read_u64(ctx, b"alarm_count")? + 1;
+            ctx.put(b"alarm_count", &count.to_be_bytes());
+            Ok(())
+        }
+    }
 }

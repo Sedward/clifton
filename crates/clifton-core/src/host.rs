@@ -309,20 +309,42 @@ impl<O: DurableObject> Host<O> {
     }
 
     /// The per-object state, lazily created on first contact.
-    fn object(&mut self, id: &ObjectId, view: &dyn ReadView) -> &mut ObjState<O> {
-        self.objects.entry(id.clone()).or_insert_with(|| ObjState {
-            instance: None,
+    ///
+    /// On an engine read error nothing is created, so the next input simply tries
+    /// again; the host never guesses an LSN or an alarm (B6).
+    fn object(
+        &mut self,
+        id: &ObjectId,
+        view: &dyn ReadView,
+    ) -> Result<&mut ObjState<O>, StorageError> {
+        if !self.objects.contains_key(id) {
             // Recovery has made the engine match the log, so the next LSN follows the
             // engine's applied LSN (I3).
-            next_lsn: view
-                .applied_lsn(id)
-                .map(|l| l.next())
-                .unwrap_or_else(|_| Lsn(1)),
-            mode: ObjMode::Idle,
-            overlay: Vec::new(),
-            alarm: view.alarm(id).ok().flatten(),
-            queue: VecDeque::new(),
-        })
+            let next_lsn = view.applied_lsn(id)?.next();
+            let alarm = view.alarm(id)?;
+            // The index must mirror the stored alarm (B3): drop any entry left by a
+            // retry before the state existed, then insert the stored one.
+            self.alarm_index.retain(|(_, o)| o != id);
+            if let Some(ts) = alarm {
+                self.alarm_index.insert((ts, id.clone()));
+            }
+            self.objects.insert(
+                id.clone(),
+                ObjState {
+                    instance: None,
+                    next_lsn,
+                    mode: ObjMode::Idle,
+                    overlay: Vec::new(),
+                    alarm,
+                    queue: VecDeque::new(),
+                },
+            );
+        }
+        match self.objects.get_mut(id) {
+            Some(state) => Ok(state),
+            // Inserted just above when missing.
+            None => Err(StorageError::Io("object state vanished".into())),
+        }
     }
 
     /// Handles one event. `view` is the engine; the host layers its own
@@ -368,7 +390,13 @@ impl<O: DurableObject> Host<O> {
             }];
         }
 
-        let state = self.object(&object, view);
+        let Ok(state) = self.object(&object, view) else {
+            // Engine read failed: create nothing, the next call retries (B6).
+            return vec![Command::Reply {
+                call,
+                result: Err(CallError::Unavailable),
+            }];
+        };
         match state.mode {
             ObjMode::Reloading => {
                 return vec![Command::Reply {
@@ -440,7 +468,7 @@ impl<O: DurableObject> Host<O> {
                 }
             }
             let old = state.alarm;
-            state.alarm = new;
+            // state.alarm is updated by update_alarm below (single source of truth, B3).
             (old, new)
         };
 
@@ -454,21 +482,26 @@ impl<O: DurableObject> Host<O> {
         // Ask the driver to apply this durable record to the engine (may lag, I4).
         cmds.push(Command::Apply(record));
 
-        // Start the next queued turn, if any (strict mode drains the queue in order).
-        let next = state.queue.pop_front();
-
-        // (Borrow of `state` ends here; the alarm index update and the next turn
-        // both need `&mut self` again.)
-
-        // Keep the alarm index in sync with the committed alarm (G7).
-        if let Some(ts) = old_alarm {
-            self.alarm_index.remove(&(ts, object.clone()));
-        }
-        if let Some(ts) = new_alarm {
-            self.alarm_index.insert((ts, object.clone()));
+        // Keep the alarm index in sync with the committed alarm (G7) and emit
+        // WakeAt when the earliest alarm changed (B4).
+        if let Some(wake) = self.update_alarm(&object, old_alarm, new_alarm) {
+            cmds.push(wake);
         }
 
-        if let Some(next) = next {
+        // Drain queued calls while the object is Idle (strict mode, G2). A read-only
+        // or failed turn returns the object to Idle; we must keep draining (B1).
+        loop {
+            let next = {
+                let state = match self.objects.get_mut(&object) {
+                    Some(s) => s,
+                    None => break,
+                };
+                if !matches!(state.mode, ObjMode::Idle) {
+                    break;
+                }
+                state.queue.pop_front()
+            };
+            let Some(next) = next else { break };
             cmds.extend(self.run_call_turn(view, &object, next.call, next.request));
         }
         cmds
@@ -528,15 +561,47 @@ impl<O: DurableObject> Host<O> {
             return Vec::new();
         };
         // The engine now reflects the durable log: adopt its position (I3).
-        state.next_lsn = view
-            .applied_lsn(&object)
-            .map(|l| l.next())
-            .unwrap_or_else(|_| Lsn(1));
-        state.alarm = view.alarm(&object).ok().flatten();
+        // If reads fail, stay in Reloading and re-emit Reload (B6).
+        let lsn = match view.applied_lsn(&object) {
+            Ok(l) => l.next(),
+            Err(_) => {
+                state.mode = ObjMode::Reloading;
+                return vec![Command::Reload { object }];
+            }
+        };
+        let new_alarm = match view.alarm(&object) {
+            Ok(a) => a,
+            Err(_) => {
+                state.mode = ObjMode::Reloading;
+                return vec![Command::Reload { object }];
+            }
+        };
+        state.next_lsn = lsn;
         state.overlay.clear();
         state.mode = ObjMode::Idle;
         state.instance = None; // rebuilt state; drop the (possibly stale) instance
-        Vec::new()
+
+        // Rebuild the alarm index from the engine (B5). We cannot use
+        // update_alarm here because the index may be empty even when
+        // state.alarm matches: handle_tick removes the entry before the
+        // turn commits, and a SyncFailed means it was never re-inserted.
+        let mut cmds = Vec::new();
+        let old_earliest = self.alarm_index.iter().next().map(|(ts, _)| *ts);
+        // Remove any stale entry for this object.
+        if let Some(ts) = state.alarm {
+            self.alarm_index.remove(&(ts, object.clone()));
+        }
+        state.alarm = new_alarm;
+        if let Some(ts) = new_alarm {
+            self.alarm_index.insert((ts, object.clone()));
+        }
+        let new_earliest = self.alarm_index.iter().next().map(|(ts, _)| *ts);
+        if new_earliest != old_earliest {
+            if let Some(ts) = new_earliest {
+                cmds.push(Command::WakeAt(ts));
+            }
+        }
+        cmds
     }
 
     fn handle_tick(&mut self, view: &dyn ReadView, now: Timestamp) -> Vec<Command<O::Response>> {
@@ -664,6 +729,13 @@ impl<O: DurableObject> Host<O> {
         view: &dyn ReadView,
         object: &ObjectId,
     ) -> Vec<Command<O::Response>> {
+        // Ensure state exists, creating it if this is a recovered alarm (B2). If the
+        // engine read fails, nothing is created and the alarm is retried (B6, G7).
+        if self.object(object, view).is_err() {
+            self.requeue_alarm(object);
+            return Vec::new();
+        }
+
         let overlay = self
             .objects
             .get(object)
@@ -677,6 +749,7 @@ impl<O: DurableObject> Host<O> {
 
         // Activate if needed.
         let Some(state) = self.objects.get_mut(object) else {
+            // Should not happen: self.object() just created the state above.
             self.requeue_alarm(object);
             return Vec::new();
         };
@@ -766,7 +839,39 @@ impl<O: DurableObject> Host<O> {
     /// Re-queues a failed alarm turn for `alarm_retry_ms` from now (I8, G7).
     fn requeue_alarm(&mut self, object: &ObjectId) {
         let retry = Timestamp(self.now.0.saturating_add(self.config.alarm_retry_ms));
-        self.alarm_index.insert((retry, object.clone()));
+        let old_alarm = self.objects.get(object).and_then(|s| s.alarm);
+        // Keep state.alarm in sync with the index (B3).
+        let _ = self.update_alarm(object, old_alarm, Some(retry));
+    }
+
+    /// Updates `state.alarm` and the alarm index for `object`.
+    /// Returns a `WakeAt` command when the earliest index entry changed (B4).
+    fn update_alarm(
+        &mut self,
+        object: &ObjectId,
+        old_alarm: Option<Timestamp>,
+        new_alarm: Option<Timestamp>,
+    ) -> Option<Command<O::Response>> {
+        if old_alarm == new_alarm {
+            return None;
+        }
+        let old_earliest = self.alarm_index.iter().next().map(|(ts, _)| *ts);
+        if let Some(ts) = old_alarm {
+            self.alarm_index.remove(&(ts, object.clone()));
+        }
+        if let Some(ts) = new_alarm {
+            self.alarm_index.insert((ts, object.clone()));
+        }
+        // Update state.alarm so it is always the single source of truth (B3).
+        if let Some(state) = self.objects.get_mut(object) {
+            state.alarm = new_alarm;
+        }
+        let new_earliest = self.alarm_index.iter().next().map(|(ts, _)| *ts);
+        if new_earliest != old_earliest {
+            new_earliest.map(Command::WakeAt)
+        } else {
+            None
+        }
     }
 }
 
