@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 983ab12d1c6cce0e39362a5a7005588be705ea87c618b8674927957ad1bcc71f # shrinks to actions = [Call { object: 2, ops: [Put { key: [2, 1], value: [] }] }, Sync, Apply, Call { object: 2, ops: [DeleteRange { start: [0], end: [3] }] }, Call { object: 2, ops: [Get { key: [2, 1] }] }, Sync]
+cc 2b97b7499c76eb6b6ae3027eb89637494713d39140c77dcdfd8632e1a197d35b # shrinks to actions = [Call { object: 0, ops: [Put { key: [0], value: [] }] }, Crash { keep_engine: false }]

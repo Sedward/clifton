@@ -13,6 +13,7 @@
 use std::fmt;
 use std::ops::Bound;
 
+pub mod mem;
 mod types;
 
 pub use types::{Batch, Entry, KeyRange, LogRecord, Lsn, ObjectId, Op, Timestamp};
@@ -188,8 +189,35 @@ pub fn recover<E: Engine, L: LogStore>(
     engine: &mut E,
     log: &L,
 ) -> Result<RecoveryReport, StorageError> {
-    let _ = (engine, log);
-    todo!("M1")
+    let mut report = RecoveryReport::default();
+    // Iterate over objects in deterministic order (sorted by ObjectId).
+    let objects = log.objects()?;
+    for object in &objects {
+        let applied = engine.applied_lsn(object)?;
+        let tail = log.tail(object)?;
+
+        if applied > tail {
+            // The engine is ahead of the log: the log is the truth (G3).
+            return Err(StorageError::Corrupt(format!(
+                "engine LSN {} ahead of log tail {} for {object:?}",
+                applied.0, tail.0
+            )));
+        }
+
+        if applied < tail {
+            let from = applied.next();
+            let records = log.read_from(object, from)?;
+            for rec in &records {
+                engine.apply(rec)?;
+            }
+            report.replayed.push(Replayed {
+                object: object.clone(),
+                from,
+                to: tail,
+            });
+        }
+    }
+    Ok(report)
 }
 
 /// Helper for implementing [`ReadView::range`]: whether `key` lies in `range`.

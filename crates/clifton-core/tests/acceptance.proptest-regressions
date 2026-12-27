@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4fdb7dbc7188d1b96a8d5ee4d386ab5c09860dbf34188ebbe497e038db7f1407 # shrinks to records = [LogRecord { object: ObjectId { class: "test", key: [120] }, lsn: Lsn(2), batch: Batch { ops: [] } }]
