@@ -13,6 +13,11 @@ For a maintainer agent picking up the project. (Implementer subagents follow `AG
 - **Implementer subagents** (DeepSeek: `deepseek/deepseek-v4-pro` with **medium** thinking for core
   work, flash models for scaffolding) implement against fixed interfaces.
 
+## Rules from Seth
+
+- Hobby project: **no paid services.** CI uses only free GitHub-hosted runners on the public repo; long simulation runs stay modest (10–20 minutes).
+- Licenses: dual MIT / Apache-2.0, keep both.
+
 ## Lessons about delegating (M1)
 
 - Tasks must be small: one file or one goal per task, `cargo check` after each edit. Large tasks or
