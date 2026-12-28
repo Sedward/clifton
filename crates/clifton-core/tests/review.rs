@@ -357,7 +357,11 @@ fn b9_wakeat_none_after_last_alarm() {
     d.run_until_quiet();
     assert_eq!(d.wake(), None, "no alarm pending: no tick needed");
     d.call(2, b"a", AlarmObjRequest::Get);
-    assert_eq!(d.replies.last().unwrap().1, Ok((1, false)), "the alarm fired once");
+    assert_eq!(
+        d.replies.last().unwrap().1,
+        Ok((1, false)),
+        "the alarm fired once"
+    );
 }
 
 /// B8: an alarm that comes due while its object is busy must not make the host ask for ticks it
@@ -380,5 +384,9 @@ fn b8_busy_alarm_runs_when_idle_without_spinning() {
     // Sync: the object becomes idle; the alarm turn must run in that same step, with no tick.
     d.run_until_quiet();
     d.call(4, b"a", AlarmObjRequest::Get);
-    assert_eq!(d.replies.last().unwrap().1, Ok((1, false)), "the alarm fired");
+    assert_eq!(
+        d.replies.last().unwrap().1,
+        Ok((1, false)),
+        "the alarm fired"
+    );
 }
